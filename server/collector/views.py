@@ -1,8 +1,8 @@
 from datetime import timedelta
 
 from django.conf import settings
-from django.db.models import Count, Max, Q
-from django.http import Http404, StreamingHttpResponse
+from django.db.models import Count, Exists, Max, OuterRef, Q
+from django.http import Http404, HttpResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.utils.http import content_disposition_header
@@ -30,12 +30,13 @@ def device_status():
 
 def build_tree(device):
     root, by_path = [], {}
-    for node in device.nodes.all():  # path 순 정렬이라 부모가 항상 먼저 온다
+    nodes = device.nodes.annotate(has_file_history=Exists(Version.objects.filter(node_id=OuterRef("pk"))))
+    for node in nodes:
         node.name, node.children = node.path.rsplit("/", 1)[-1], []
         by_path[node.path] = node
     for path in sorted(by_path, key=lambda p: p.split("/")):
         node = by_path[path]
-        if node.is_dir and node.deleted and not _has_history(node, by_path):
+        if node.is_dir and node.deleted and not node.has_file_history and not _has_history(node, by_path):
             continue  # 파일 이력이 없는 삭제 폴더는 숨긴다
         parent = by_path.get(path.rsplit("/", 1)[0]) if "/" in path else None
         (parent.children if parent else root).append(node)
@@ -44,7 +45,7 @@ def build_tree(device):
 
 def _has_history(directory, by_path):
     prefix = directory.path + "/"
-    return any(not n.is_dir for p, n in by_path.items() if p.startswith(prefix))
+    return any(not n.is_dir or n.has_file_history for p, n in by_path.items() if p.startswith(prefix))
 
 
 def index(request):
@@ -56,8 +57,10 @@ def index(request):
 
 
 def file_detail(request, node_id):
-    node = get_object_or_404(Node.objects.select_related("device"), pk=node_id, is_dir=False)
+    node = get_object_or_404(Node.objects.select_related("device"), pk=node_id)
     versions = list(node.versions.select_related("source"))
+    if not versions:
+        raise Http404
     shown = None
     if request.GET.get("v", "").isdecimal():
         shown = next((v for v in versions if v.number == int(request.GET["v"]) and v.sha256), None)
@@ -97,6 +100,8 @@ def download(request, version_id):
 def rollback(request, node_id):
     try:
         services.rollback(node_id, int(request.POST.get("version", "")), request.user.get_username())
+    except services.BadEvent as e:
+        return HttpResponse(str(e), status=409, content_type="text/plain; charset=utf-8")
     except (ValueError, Node.DoesNotExist, Version.DoesNotExist):
         raise Http404
     return redirect("file", node_id=node_id)

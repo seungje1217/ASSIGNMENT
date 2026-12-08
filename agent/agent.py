@@ -1,13 +1,14 @@
 """장비 PC Agent: 폴더를 감시해 변경분을 Data Server로 보낸다(단방향 HTTP).
 
 설계
-- watchdog 이벤트는 "이 경로를 다시 보라"는 신호로만 쓴다. 무엇을 보낼지는 보낼 시점의
-  실제 파일과 마지막으로 서버가 받은 상태를 비교해 정한다.
-- 파일 내용을 따로 쌓아 두지 않는다(장비 PC 용량 제약). 상태 파일에는 해시·크기만 남긴다.
+- 일반 파일은 전송 시점의 실제 내용과 마지막 수신 상태를 비교한다.
+- 짧게 존재하는 .tmp는 watchdog 이벤트를 받을 때 내용을 먼저 보관한다.
+- 일반 파일은 지문만 저장하고, 짧게 존재하는 .tmp만 상한이 있는 디스크 큐에 보관한다.
 - 서버가 202로 받은 뒤에야 상태를 갱신하므로, 끊겨 있던 변경은 복구 후 다시 보낸다.
 """
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -15,6 +16,7 @@ import logging
 import os
 import socket
 import ssl
+import stat
 import threading
 import time
 import unicodedata
@@ -27,6 +29,8 @@ from urllib.parse import quote, urlencode
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
+from spool import SnapshotQueue
+
 log = logging.getLogger("agent")
 IGNORED = {".DS_Store", "Thumbs.db"}
 CHUNK_SIZE = 4 * 1024 * 1024  # 이보다 크면 나눠 보낸다
@@ -36,11 +40,11 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def hash_file(path, size, split):
+def hash_file(path, size, split, opener=open):
     """파일의 앞 size바이트를 한 번만 읽어 (전체, 앞 split바이트, 나머지) 해시를 구한다."""
     full, head, tail = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
     position = 0
-    with open(path, "rb") as f:
+    with opener(path, "rb") as f:
         while position < size:
             chunk = f.read(min(1024 * 1024, size - position))
             if not chunk:
@@ -95,7 +99,8 @@ class Client:
 
 
 class Agent:
-    def __init__(self, root, client, state_file, settle=1.0, tmp_settle=5.0, max_wait=10.0):
+    def __init__(self, root, client, state_file, settle=1.0, tmp_settle=0.0, max_wait=10.0,
+                 spool_max_bytes=64 * 1024 * 1024, spool_max_events=4096):
         self.root, self.client, self.state_file = Path(root).resolve(), client, Path(state_file)
         self.settle, self.tmp_settle, self.max_wait = settle, tmp_settle, max_wait
         # rel -> None(폴더) | {"sha", "size", "mtime"}
@@ -106,6 +111,37 @@ class Agent:
         self.chunk_size = CHUNK_SIZE
         self.epoch_file = self.state_file.with_suffix(".epoch")
         self.requests = []  # 서버가 heartbeat 응답으로 보낸 (epoch, 재전송 경로)
+        self.snapshots = SnapshotQueue(self.state_file.with_suffix(".spool"),
+                                       spool_max_bytes, spool_max_events)
+        self.capture_error = ""
+
+    @contextmanager
+    def open_source(self, path, mode="rb"):
+        """POSIX에서는 상위 폴더까지 링크 없이 열고, Windows에서도 읽기 전후 경로를 검증한다."""
+        path = Path(path)
+        if self.rel(path) is None or not path.resolve().is_relative_to(self.root):
+            raise RuntimeError("감시 폴더 밖의 경로 또는 심볼릭 링크입니다")
+        if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+            directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                parts = path.relative_to(self.root).parts
+                for part in parts[:-1]:
+                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                    os.close(directory)
+                    directory = child
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            finally:
+                os.close(directory)
+            source = os.fdopen(fd, "rb")
+        else:
+            source = open(path, mode)
+        with source:
+            opened = os.fstat(source.fileno())
+            if (not stat.S_ISREG(opened.st_mode) or self.rel(path) is None
+                    or not path.resolve().is_relative_to(self.root)
+                    or not os.path.samestat(opened, path.stat())):
+                raise RuntimeError("읽기 전에 파일 경로가 변경되었습니다")
+            yield source
 
     def rel(self, path):
         path = Path(os.fsdecode(path))
@@ -125,6 +161,24 @@ class Agent:
         now = time.monotonic()
         with self.lock:
             self.dirty.setdefault(rel, [now, now])[1] = now
+        if rel.lower().endswith(".tmp"):
+            self.capture_tmp(rel)
+
+    def capture_tmp(self, rel):
+        path = self.root / rel
+        if self.rel(path) is None or path.is_dir():
+            return
+        try:
+            self.snapshots.capture(rel, lambda: self.open_source(path), deleted=not path.exists(),
+                                   known=self.state.get(rel))
+            if self.capture_error.startswith(rel + ":"):
+                self.capture_error = ""
+        except FileNotFoundError:
+            # OS가 이벤트를 전달하기 전에 이미 사라졌다면 내용은 복구할 수 없다.
+            self.capture_error = f"{rel}: 스냅샷 전에 파일이 사라졌습니다"
+        except (OSError, RuntimeError) as e:
+            self.capture_error = f"{rel}: {e}"[:300]
+            log.warning(".tmp 보관 실패 %s", self.capture_error)
 
     def scan(self):
         """시작할 때와 주기적으로 전체를 비교한다. 감시 이벤트를 놓쳐도(네트워크 드라이브, 재시작) 복구된다."""
@@ -156,8 +210,7 @@ class Agent:
         with self.lock:
             ready = []
             for rel, (first, last) in self.dirty.items():
-                # .tmp는 생성·삭제가 잦다. 더 오래 지켜보고, 그 전에 사라지면 보내지 않는다.
-                # 단, 계속 갱신되며 남아 있는 파일은 3 * max_wait마다 한 번은 보낸다.
+                # .tmp 내용은 mark 시점에 이미 보관되어 안정화 대기 중 삭제되어도 남는다.
                 if rel.lower().endswith(".tmp"):
                     if now - last >= self.tmp_settle or now - first >= 3 * self.max_wait:
                         ready.append(rel)
@@ -188,13 +241,24 @@ class Agent:
 
     def flush(self):
         self.apply_server_requests()
+        try:
+            self.flush_snapshots()
+        except (OSError, RuntimeError) as e:
+            self.error = f".tmp 전송 보류: {e}"[:300]
+            return
         if not self.root.is_dir():
             return
         for rel in self.due(time.monotonic()):
             with self.lock:
                 entry = self.dirty.pop(rel)
             try:
-                self.sync(rel)
+                path = self.root / rel
+                if (rel.lower().endswith(".tmp") and self.rel(path) is not None
+                        and not path.is_dir() and not (rel in self.state and self.state[rel] is None)):
+                    self.capture_tmp(rel)
+                    self.flush_snapshots()
+                else:
+                    self.sync(rel)
                 self.error = ""
             except (OSError, RuntimeError) as e:
                 with self.lock:
@@ -203,6 +267,20 @@ class Agent:
                 log.warning("전송 보류 %s", self.error)
                 if isinstance(e, urllib.error.URLError):
                     return  # 서버에 닿지 않으면 나머지도 다음에
+
+    def flush_snapshots(self):
+        while entry := self.snapshots.first():
+            rel = entry["rel"]
+            if entry["kind"] == "delete":
+                self.send("delete", rel)
+                self.state.pop(rel, None)
+            else:
+                path = self.snapshots.directory / entry["filename"]
+                if not self.upload("upsert", rel, path, 0, entry["size"], entry["sha"], entry["sha"], snapshot=True):
+                    raise RuntimeError("서버 응답 409")
+                self.state[rel] = {"sha": entry["sha"], "size": entry["size"], "mtime": entry["mtime"]}
+            self.save()
+            self.snapshots.acknowledge(entry["id"])
 
     def send(self, kind, rel, size=None, **kwargs):
         status = self.client.send(kind, rel, **kwargs)
@@ -215,6 +293,13 @@ class Agent:
 
     def sync(self, rel):
         path = self.root / rel
+        if self.rel(path) is None:
+            # 추적하던 파일 또는 상위 폴더가 링크로 바뀌어도 내용을 읽지 않는다.
+            if rel in self.state:
+                self.send("rmdir" if self.state[rel] is None else "delete", rel)
+                del self.state[rel]
+                self.save()
+            return
         if path.is_file():
             self.sync_file(rel, path)
             return
@@ -237,7 +322,7 @@ class Agent:
         known = self.state.get(rel)
         size = before.st_size
         split = known["size"] if known and 0 < known["size"] < size else 0
-        digest, head, tail = hash_file(path, size, split)
+        digest, head, tail = hash_file(path, size, split, self.open_source)
         after = path.stat()
         # 앞부분이 이전 내용 그대로면 늘어난 부분만 보낸다(확장자가 아니라 내용으로 판단).
         appended = split > 0 and head == known["sha"]
@@ -251,9 +336,9 @@ class Agent:
         self.state[rel] = {"sha": digest, "size": size, "mtime": before.st_mtime_ns}
         self.save()
 
-    def upload(self, kind, rel, path, start, end, payload_sha, sha, base=""):
+    def upload(self, kind, rel, path, start, end, payload_sha, sha, base="", snapshot=False):
         """파일의 [start, end) 구간을 보낸다. 크면 조각으로 올린 뒤 이벤트를 확정한다."""
-        with open(path, "rb") as f:
+        with (open(path, "rb") if snapshot else self.open_source(path)) as f:
             f.seek(start)
             if end - start <= self.chunk_size:
                 data = f.read(end - start)
@@ -274,7 +359,9 @@ class Agent:
 
     def heartbeat_forever(self, interval, stop):
         while not stop.is_set():
-            body = json.dumps({"host": socket.gethostname(), "pending": len(self.dirty), "error": self.error})
+            body = json.dumps({"host": socket.gethostname(),
+                               "pending": len(self.dirty) + self.snapshots.count(),
+                               "error": self.capture_error or self.error})
             try:
                 status, reply = self.client.post("/api/heartbeat/", body.encode())
                 if status != 200:
@@ -329,16 +416,20 @@ def main():
     parser.add_argument("--key", default=os.environ.get("AGENT_KEY"), help="장비 API 키 (또는 AGENT_KEY)")
     parser.add_argument("--state", help="상태 파일 (기본: .agent_state/<장비>.json)")
     parser.add_argument("--cafile", help="HTTPS 서버의 인증서(사설 인증서일 때)")
-    parser.add_argument("--tmp-settle", type=float, default=5.0, help=".tmp 안정화 대기(초)")
+    parser.add_argument("--tmp-settle", type=float, default=0.0, help=".tmp 재확인 대기(초), 최초 감지는 즉시 보관")
+    parser.add_argument("--spool-max-mb", type=int, default=64, help=".tmp 보관 큐 용량 상한(MiB)")
     args = parser.parse_args()
     if not args.key:
         parser.error("--key 또는 AGENT_KEY가 필요합니다")
+    if args.spool_max_mb <= 0:
+        parser.error("--spool-max-mb는 양수여야 합니다")
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s [{args.device}] %(message)s")
     Agent(
         args.root or Path("T_drive") / args.device,
         Client(args.server, args.device, args.key, args.cafile),
         args.state or Path(".agent_state") / f"{args.device}.json",
         tmp_settle=args.tmp_settle,
+        spool_max_bytes=args.spool_max_mb * 1024 * 1024,
     ).run()
 
 

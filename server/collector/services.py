@@ -32,13 +32,19 @@ def add_version(node, action, actor, sha="", size=0, source=None):
     )
 
 
-def ensure_node(device, path, is_dir):
+def make_directory(node, actor):
+    if not node.is_dir and not node.deleted and node.versions.exists():
+        add_version(node, Version.Action.DELETED, actor)
+    node.is_dir, node.deleted = True, False
+    node.save(update_fields=["is_dir", "deleted"])
+
+
+def ensure_node(device, path, is_dir, actor=None):
     """상위 폴더까지 만들어 두어 어떤 순서로 도착해도 트리가 이어진다."""
     parts = path.split("/")
     for i in range(1, len(parts)):
-        Node.objects.update_or_create(
-            device=device, path="/".join(parts[:i]), defaults={"is_dir": True, "deleted": False}
-        )
+        parent, _ = Node.objects.get_or_create(device=device, path="/".join(parts[:i]), defaults={"is_dir": True})
+        make_directory(parent, actor or device.name)
     node, _ = Node.objects.get_or_create(device=device, path=path, defaults={"is_dir": is_dir})
     return node
 
@@ -47,8 +53,7 @@ def apply_event(event):
     device = event.device
     if event.kind == Event.Kind.MKDIR:
         node = ensure_node(device, event.path, is_dir=True)
-        node.is_dir, node.deleted = True, False
-        node.save()
+        make_directory(node, device.name)
         return
     if event.kind == Event.Kind.RMDIR:
         Node.objects.filter(device=device, path=event.path, is_dir=True).update(deleted=True)
@@ -105,5 +110,9 @@ def rollback(node_id, version_id, actor):
     Device.objects.select_for_update().get(pk=node.device_id)  # Celery 반영과 겹치지 않게
     node.refresh_from_db()
     source = node.versions.exclude(sha256="").get(pk=version_id)
-    ensure_node(node.device, node.path, is_dir=False)  # 삭제된 상위 폴더 되살리기
+    if node.is_dir and Node.objects.filter(device=node.device, path__startswith=node.path + "/", deleted=False).exists():
+        raise BadEvent("하위 항목이 있는 폴더는 파일로 롤백할 수 없습니다. 먼저 하위 항목을 삭제해 주세요.")
+    ensure_node(node.device, node.path, is_dir=False, actor=actor)  # 삭제된 상위 폴더 되살리기
+    node.is_dir = False
+    node.save(update_fields=["is_dir"])
     return add_version(node, Version.Action.ROLLBACK, actor, sha=source.sha256, size=source.size, source=source)

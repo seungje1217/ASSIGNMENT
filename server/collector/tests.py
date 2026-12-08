@@ -86,6 +86,61 @@ class PipelineTest(TestCase):
         self.post("append", "log.txt", b"c\n", base=storage.sha256(b"b\n"), sha=storage.sha256(full))
         self.assertEqual(storage.read_blob(node.versions.first().sha256), full)
 
+    def test_file_becomes_directory_keeps_delete_history_and_history_link(self):
+        self.post("upsert", "a", b"old file")
+        node = Node.objects.get(path="a")
+        self.post("upsert", "a/b.csv", b"child")  # Agent는 하위 경로부터 전송한다
+        self.post("delete", "a")
+        self.post("mkdir", "a")
+        node.refresh_from_db()
+        self.assertTrue(node.is_dir)
+        self.assertEqual(self.history("a"), [(1, "created"), (2, "deleted")])
+        self.client.login(username="admin", password="pw")
+        self.assertContains(self.client.get("/"), f'/files/{node.pk}/')
+        self.assertContains(self.client.get(f"/files/{node.pk}/"), "old file")
+
+    def test_explicit_mkdir_also_records_file_deletion_once(self):
+        self.post("upsert", "a", b"old file")
+        self.post("mkdir", "a")
+        self.post("mkdir", "a")
+        self.assertEqual(self.history("a"), [(1, "created"), (2, "deleted")])
+
+    def test_deleted_parent_keeps_nested_former_file_history_visible(self):
+        self.post("upsert", "parent/a", b"old file")
+        node = Node.objects.get(path="parent/a")
+        self.post("mkdir", "parent/a")
+        self.post("rmdir", "parent/a")
+        self.post("rmdir", "parent")
+        self.client.login(username="admin", password="pw")
+        self.assertContains(self.client.get("/"), f'/files/{node.pk}/')
+
+    def test_directory_history_rollback_rejects_live_children_and_restores_empty_directory(self):
+        self.post("upsert", "a", b"old file")
+        node = Node.objects.get(path="a")
+        first = node.versions.get()
+        self.post("upsert", "a/b.csv", b"child")
+        self.client.login(username="admin", password="pw")
+        url = f"/files/{node.pk}/rollback/"
+        self.assertEqual(self.client.post(url, {"version": first.pk}).status_code, 409)
+        node.refresh_from_db()
+        self.assertTrue(node.is_dir)
+        self.assertEqual(node.versions.count(), 2)
+        self.post("delete", "a/b.csv")
+        self.post("rmdir", "a")
+        self.assertContains(self.client.get("/"), f'/files/{node.pk}/')
+        self.assertEqual(self.client.post(url, {"version": first.pk}).status_code, 302)
+        node.refresh_from_db()
+        self.assertFalse(node.is_dir)
+        self.assertFalse(node.deleted)
+        self.assertEqual(storage.read_blob(node.versions.first().sha256), b"old file")
+
+    def test_tmp_recreation_records_both_lifetimes(self):
+        for data in (b"1 2 3", b"4 5 6"):
+            self.post("upsert", "scan.tmp", data)
+            self.post("delete", "scan.tmp")
+        self.assertEqual(self.history("scan.tmp"), [(1, "created"), (2, "deleted"),
+                                                     (3, "created"), (4, "deleted")])
+
     def test_append_with_unknown_base_asks_for_full_file(self):
         response = self.post("append", "log.txt", b"c", base="0" * 64, sha="1" * 64)
         self.assertEqual(response.status_code, 409)

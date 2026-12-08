@@ -3,6 +3,7 @@
   <li>
     {% if n.is_dir %}
       <span class="{% if n.deleted %}gone{% endif %}">📁 {{ n.name }}</span>
+      {% if n.has_file_history %}<a href="{% url 'file' n.pk %}">이전 파일 이력</a>{% endif %}
       {% if n.children %}{% include "_tree.html" with nodes=n.children %}{% endif %}
     {% else %}
       📄 <a href="{% url 'file' n.pk %}" class="{% if n.deleted %}gone{% endif %}">{{ n.name }}</a>

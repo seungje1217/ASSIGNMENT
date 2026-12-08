@@ -51,13 +51,67 @@ class AgentTest(unittest.TestCase):
         f.unlink()
         self.assertEqual(self.cycle(), [("delete", "log.txt", b"")])
 
-    def test_short_lived_tmp_is_not_sent(self):
+    def test_short_lived_tmp_content_and_delete_are_sent(self):
         f = self.root / "scan.tmp"
         f.write_text("1 2 3")
         self.agent.mark("scan.tmp")
         f.unlink()
+        self.agent.mark("scan.tmp")
         self.agent.flush()
-        self.assertEqual(self.client.sent, [])
+        self.assertEqual(self.client.sent, [("upsert", "scan.tmp", b"1 2 3"), ("delete", "scan.tmp", b"")])
+
+    def test_tmp_snapshots_survive_failure_restart_and_recreation(self):
+        f = self.root / "scan.tmp"
+        for data in (b"first", b"second"):
+            f.write_bytes(data)
+            self.agent.mark("scan.tmp")
+            f.unlink()
+            self.agent.mark("scan.tmp")
+        self.client.status = 500
+        self.agent.flush()
+        self.assertEqual(self.agent.snapshots.count(), 4)
+        self.agent = self.new_agent()
+        self.client.status = 202
+        self.client.sent.clear()
+        self.agent.flush()
+        self.assertEqual(self.client.sent, [("upsert", "scan.tmp", b"first"), ("delete", "scan.tmp", b""),
+                                           ("upsert", "scan.tmp", b"second"), ("delete", "scan.tmp", b"")])
+        self.assertEqual(self.agent.snapshots.count(), 0)
+
+    def test_tmp_disk_limit_reports_error_and_preserves_queued_content(self):
+        self.agent.snapshots.max_bytes = 4
+        f = self.root / "scan.tmp"
+        f.write_bytes(b"1234")
+        self.agent.mark("scan.tmp")
+        f.write_bytes(b"56789")
+        self.agent.mark("scan.tmp")
+        self.assertIn("상한", self.agent.capture_error)
+        self.assertEqual(self.agent.snapshots.count(), 1)
+        self.assertEqual(sum(p.stat().st_size for p in self.agent.snapshots.directory.glob("snapshot-*")), 4)
+        self.agent.flush()
+        self.assertEqual(self.client.sent[0], ("upsert", "scan.tmp", b"1234"))
+        self.assertIn("상한", self.agent.capture_error)
+
+    def test_tmp_event_limit_also_bounds_empty_snapshots_and_deletions(self):
+        self.agent.snapshots.max_events = 2
+        f = self.root / "scan.tmp"
+        f.write_bytes(b"")
+        self.agent.mark("scan.tmp")
+        f.unlink()
+        self.agent.mark("scan.tmp")
+        f.write_bytes(b"")
+        self.agent.mark("scan.tmp")
+        self.assertEqual(self.agent.snapshots.count(), 2)
+        self.assertIn("이벤트 상한", self.agent.capture_error)
+
+    def test_large_tmp_snapshot_uses_chunk_upload(self):
+        self.agent.chunk_size = 4
+        f = self.root / "big.tmp"
+        f.write_bytes(b"0123456789")
+        self.agent.mark("big.tmp")
+        f.unlink()
+        self.agent.flush()
+        self.assertEqual(self.client.sent, [("upsert", "big.tmp", b"0123456789"), ("delete", "big.tmp", b"")])
 
     def test_constantly_updated_tmp_is_still_backed_up(self):
         agent = Agent(self.root, self.client, Path(self.tmp.name) / "s2.json")
@@ -76,6 +130,13 @@ class AgentTest(unittest.TestCase):
         (self.root / "batch 01" / "a b.csv").write_text("x")
         kinds = {(k, r) for k, r, _ in self.cycle()}
         self.assertEqual(kinds, {("mkdir", "archive"), ("mkdir", "batch 01"), ("upsert", "batch 01/a b.csv")})
+
+    def test_directory_with_tmp_suffix_is_still_synchronized(self):
+        directory = self.root / "folder.tmp"
+        directory.mkdir()
+        self.assertEqual(self.cycle(), [("mkdir", "folder.tmp", b"")])
+        directory.rmdir()
+        self.assertEqual(self.cycle(), [("rmdir", "folder.tmp", b"")])
 
     def test_failed_send_is_retried_and_offline_delete_survives_restart(self):
         (self.root / "a.csv").write_text("1")
@@ -107,6 +168,44 @@ class AgentTest(unittest.TestCase):
         secret.write_text("secret")
         (self.root / "link.txt").symlink_to(secret)
         self.assertEqual(self.cycle(), [])
+
+    def test_tracked_file_replaced_by_symlink_does_not_upload_target(self):
+        tracked = self.root / "result.csv"
+        tracked.write_bytes(b"original")
+        self.cycle()
+        secret = Path(self.tmp.name) / "secret.txt"
+        secret.write_bytes(b"secret")
+        tracked.unlink()
+        tracked.symlink_to(secret)
+        self.assertEqual(self.cycle(), [("delete", "result.csv", b"")])
+
+    def test_tracked_parent_replaced_by_symlink_does_not_upload_target(self):
+        parent = self.root / "folder"
+        parent.mkdir()
+        (parent / "a.csv").write_bytes(b"original")
+        self.cycle()
+        (parent / "a.csv").unlink()
+        parent.rmdir()
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "a.csv").write_bytes(b"secret")
+        parent.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(self.cycle(), [("delete", "folder/a.csv", b""), ("rmdir", "folder", b"")])
+
+    def test_link_swap_between_hashing_and_upload_is_blocked(self):
+        from agent import hash_file
+        tracked = self.root / "result.csv"
+        tracked.write_bytes(b"original")
+        secret = Path(self.tmp.name) / "secret.txt"
+        secret.write_bytes(b"secret")
+        def swap(*args):
+            result = hash_file(*args)
+            tracked.unlink()
+            tracked.symlink_to(secret)
+            return result
+        with patch("agent.hash_file", side_effect=swap):
+            self.cycle()
+        self.assertEqual(self.client.sent, [])
 
     def test_missing_root_does_not_delete_everything(self):
         (self.root / "a.csv").write_text("1")
