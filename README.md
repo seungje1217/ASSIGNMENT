@@ -7,7 +7,7 @@
 ![Celery](https://img.shields.io/badge/Celery-5.5-37814A?style=flat-square&logo=celery&logoColor=white)
 ![RabbitMQ](https://img.shields.io/badge/RabbitMQ-4-FF6600?style=flat-square&logo=rabbitmq&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?style=flat-square&logo=postgresql&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-40-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-41-brightgreen?style=flat-square)
 
 장비 PC의 `T_drive/<장비>` 폴더에서 생기는 생성·수정·삭제를 Agent가 감지해 단방향 HTTP로 보내고, Data Server가 파일 내용과 이력을 보관합니다. 웹 대시보드에서 장비별 폴더, 버전 이력, Agent 상태를 확인하고 이전 버전으로 되돌릴 수 있습니다.
 
@@ -222,6 +222,6 @@ cd agent && ../.venv/bin/python -m unittest test_agent
 - 이름 변경은 삭제 + 생성으로 기록됩니다. 파일 화면에는 같은 내용이 지워진 경로를 "이전 이름"으로 추정해 연결합니다.
 - 이벤트 기록과 이전 버전은 계속 쌓입니다(보존 정책 없음).
 - 계정과 장비 키는 시험용입니다. 운영에서는 장비 키 발급·폐기, `SECRET_KEY` 분리 보관, TLS 적용이 필요합니다.
-- Agent 상태 저장과 첫 동기화는 파일 1만 개(가짜 서버, macOS)로만 확인했습니다. 대시보드의 대량 파일 표시와 Windows 동작은 확인하지 않았습니다.
+- Agent 상태 저장과 첫 동기화는 파일 1만 개(가짜 서버, macOS)로만 확인했습니다. Windows는 GitHub Actions에서 Agent 테스트와 실행 파일 빌드를 확인했고, 실제 장비 PC·네트워크 드라이브와 GUI 화면은 확인하지 않았습니다. 대시보드의 대량 파일 표시도 측정하지 않았습니다.
 - Agent는 파일을 하나 보낼 때마다 상태 파일 전체를 다시 씁니다. 파일이 수만 개면 SQLite로 바꿔야 합니다.
 - macOS에서만 확인했습니다. Windows 장비 PC는 별도 확인과 빌드가 필요합니다.

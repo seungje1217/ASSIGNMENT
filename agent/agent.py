@@ -17,6 +17,7 @@ import os
 import socket
 import ssl
 import stat
+import sys
 import threading
 import time
 import unicodedata
@@ -485,6 +486,10 @@ class Agent:
 
 
 def main():
+    # 한글을 표현할 수 없는 콘솔(영문 Windows 등)에서도 죽지 않고 ?로 출력한다.
+    for stream in (sys.stdout, sys.stderr):
+        if stream:
+            stream.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description="장비 데이터 수집 Agent")
     parser.add_argument("--device", required=True, help="장비 이름 (예: eqA)")
     parser.add_argument("--root", help="감시 폴더 (기본: T_drive/<장비>)")
