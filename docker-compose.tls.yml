@@ -1,0 +1,7 @@
+# HTTPS로 실행: ./scripts/make_cert.sh 후
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d
+services:
+  web:
+    command: sh -c "python manage.py migrate --noinput && python manage.py setup_demo && gunicorn config.wsgi -b 0.0.0.0:8000 -w 2 --threads 4 --certfile /certs/server.crt --keyfile /certs/server.key"
+    volumes:
+      - ./certs:/certs:ro

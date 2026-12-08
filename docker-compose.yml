@@ -1,0 +1,60 @@
+x-app: &app
+  build: .
+  environment:
+    POSTGRES_HOST: db
+    POSTGRES_PASSWORD: dataserver
+    CELERY_BROKER_URL: amqp://guest:guest@rabbitmq:5672//
+    STORAGE_ROOT: /data
+    # 로컬 시연용 값. 실제 운영에서는 비밀 저장소에서 주입한다.
+    DEVICE_KEYS: eqA:demo-key-eqA,eqB:demo-key-eqB,eqC:demo-key-eqC,eqD:demo-key-eqD
+    DASHBOARD_USER: 임승제
+    DASHBOARD_PASSWORD: admin
+  volumes:
+    - storage:/data
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: dataserver
+      POSTGRES_PASSWORD: dataserver
+      POSTGRES_DB: dataserver
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dataserver"]
+      interval: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    hostname: rabbitmq # 큐 데이터 디렉토리가 호스트명 기준이라 고정해야 재시작 후에도 메시지가 남는다
+    ports:
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - mqdata:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      retries: 20
+
+  web:
+    <<: *app
+    command: sh -c "python manage.py migrate --noinput && python manage.py setup_demo && gunicorn config.wsgi -b 0.0.0.0:8000 -w 2 --threads 4"
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  worker:
+    <<: *app
+    command: celery -A config worker -l info --concurrency 4
+    depends_on:
+      db: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+volumes:
+  pgdata:
+  mqdata:
+  storage:

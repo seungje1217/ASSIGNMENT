@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card" style="max-width:320px;margin:60px auto">
+  <h3>대시보드 로그인</h3>
+  <form method="post">
+    {% csrf_token %}
+    {% if form.errors %}<p class="badge failed">아이디 또는 비밀번호가 올바르지 않습니다.</p>{% endif %}
+    <p><label>아이디<br><input name="username" autocomplete="username" required></label></p>
+    <p><label>비밀번호<br><input name="password" type="password" autocomplete="current-password" required></label></p>
+    <input type="hidden" name="next" value="{{ next }}">
+    <button>로그인</button>
+  </form>
+</div>
+{% endblock %}

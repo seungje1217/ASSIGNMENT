@@ -1,0 +1,13 @@
+<ul class="tree">
+  {% for n in nodes %}
+  <li>
+    {% if n.is_dir %}
+      <span class="{% if n.deleted %}gone{% endif %}">📁 {{ n.name }}</span>
+      {% if n.children %}{% include "_tree.html" with nodes=n.children %}{% endif %}
+    {% else %}
+      📄 <a href="{% url 'file' n.pk %}" class="{% if n.deleted %}gone{% endif %}">{{ n.name }}</a>
+      {% if n.deleted %}<span class="badge deleted">삭제됨</span>{% endif %}
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>

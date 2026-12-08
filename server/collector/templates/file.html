@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}{{ node.path }}{% endblock %}
+{% block content %}
+<p><a href="/">← 디렉토리</a></p>
+<h2>{{ node.device.name }} / {{ node.path }}
+  {% if node.deleted %}<span class="badge deleted">삭제됨</span>{% endif %}</h2>
+<table>
+  <tr><th>버전</th><th>동작</th><th>시각</th><th>크기</th><th>SHA-256</th><th>수행자</th><th></th></tr>
+  {% for v in versions %}
+  <tr>
+    <td>#{{ v.number }} {% if v.pk == current.pk %}<span class="badge online">현재</span>{% endif %}</td>
+    <td><span class="badge {{ v.action }}">{{ v.get_action_display }}</span>
+      {% if v.source %}<span class="muted">← #{{ v.source.number }}</span>{% endif %}</td>
+    <td>{{ v.created_at|date:"Y-m-d H:i:s" }}</td>
+    <td>{% if v.sha256 %}{{ v.size }} B{% else %}-{% endif %}</td>
+    <td><code>{{ v.sha256|slice:":10"|default:"-" }}</code></td>
+    <td>{{ v.actor }}</td>
+    <td>
+      {% if v.sha256 %}
+      <a href="?v={{ v.number }}">보기</a> · <a href="{% url 'download' v.pk %}">다운로드</a>
+      {% if v.pk != current.pk %}
+      <form method="post" action="{% url 'rollback' node.pk %}" style="display:inline"
+            onsubmit="return confirm('#{{ v.number }} 버전으로 복원할까요?')">
+        {% csrf_token %}<input type="hidden" name="version" value="{{ v.pk }}"><button>롤백</button>
+      </form>
+      {% endif %}
+      {% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% if shown %}
+<h2>#{{ shown.number }} 미리보기</h2>
+<pre>{{ preview }}</pre>
+{% endif %}
+<p class="muted">롤백은 Data Server의 활성 버전만 바꿉니다. 통신이 단방향이라 장비 PC의 파일은 변경되지 않습니다.</p>
+{% endblock %}

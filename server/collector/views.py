@@ -1,0 +1,102 @@
+from datetime import timedelta
+
+from django.conf import settings
+from django.db.models import Count, Max, Q
+from django.http import Http404, StreamingHttpResponse
+from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
+from django.utils.http import content_disposition_header
+from django.views.decorators.http import require_POST
+
+from . import services, storage
+from .models import Device, Event, Node, Version
+
+PREVIEW_BYTES = 4096
+
+
+def device_status():
+    online_after = timezone.now() - timedelta(seconds=settings.AGENT_OFFLINE_AFTER_SECONDS)
+    devices = list(
+        Device.objects.annotate(
+            queued=Count("events", filter=Q(events__status=Event.Status.PENDING)),
+            last_sync=Max("events__processed_at", filter=Q(events__status=Event.Status.DONE)),
+        ).order_by("name")  # 집계 쿼리에는 Meta.ordering이 적용되지 않는다
+    )
+    for d in devices:
+        d.online = bool(d.last_seen and d.last_seen > online_after)
+        d.failed = d.unresolved_failures().count()
+    return devices
+
+
+def build_tree(device):
+    root, by_path = [], {}
+    for node in device.nodes.all():  # path 순 정렬이라 부모가 항상 먼저 온다
+        node.name, node.children = node.path.rsplit("/", 1)[-1], []
+        by_path[node.path] = node
+    for path in sorted(by_path, key=lambda p: p.split("/")):
+        node = by_path[path]
+        if node.is_dir and node.deleted and not _has_history(node, by_path):
+            continue  # 파일 이력이 없는 삭제 폴더는 숨긴다
+        parent = by_path.get(path.rsplit("/", 1)[0]) if "/" in path else None
+        (parent.children if parent else root).append(node)
+    return root
+
+
+def _has_history(directory, by_path):
+    prefix = directory.path + "/"
+    return any(not n.is_dir for p, n in by_path.items() if p.startswith(prefix))
+
+
+def index(request):
+    devices = device_status()
+    for d in devices:
+        d.tree = build_tree(d)
+    recent = Event.objects.select_related("device").order_by("-id")[:15]
+    return render(request, "index.html", {"devices": devices, "recent": recent})
+
+
+def file_detail(request, node_id):
+    node = get_object_or_404(Node.objects.select_related("device"), pk=node_id, is_dir=False)
+    versions = list(node.versions.select_related("source"))
+    shown = None
+    if request.GET.get("v", "").isdecimal():
+        shown = next((v for v in versions if v.number == int(request.GET["v"]) and v.sha256), None)
+    shown = shown or next((v for v in versions if v.sha256), None)
+    preview = ""
+    if shown:
+        with storage.open_blob(shown.sha256) as f:
+            head = f.read(PREVIEW_BYTES)
+        text = head.decode("utf-8", errors="replace")
+        if b"\0" in head or text.count("�") > 4:
+            preview = "\n".join(f"{i:08x}  {head[i:i + 16].hex(' ')}" for i in range(0, min(len(head), 256), 16))
+        else:
+            preview = text
+    return render(
+        request,
+        "file.html",
+        {"node": node, "versions": versions, "current": versions[0] if versions else None,
+         "shown": shown, "preview": preview},
+    )
+
+
+def download(request, version_id):
+    version = get_object_or_404(Version.objects.select_related("node"), pk=version_id)
+    if not version.sha256:
+        raise Http404
+    def stream():
+        with storage.open_blob(version.sha256) as f:
+            yield from storage.iter_chunks(f)
+
+    response = StreamingHttpResponse(stream(), content_type="application/octet-stream")
+    response["Content-Length"] = version.size
+    response["Content-Disposition"] = content_disposition_header(True, version.node.path.rsplit("/", 1)[-1])
+    return response
+
+
+@require_POST
+def rollback(request, node_id):
+    try:
+        services.rollback(node_id, int(request.POST.get("version", "")), request.user.get_username())
+    except (ValueError, Node.DoesNotExist, Version.DoesNotExist):
+        raise Http404
+    return redirect("file", node_id=node_id)
