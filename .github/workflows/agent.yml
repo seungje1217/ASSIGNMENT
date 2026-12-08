@@ -1,0 +1,26 @@
+# Agent는 장비 PC(Windows)에서 직접 돌기 때문에 Docker가 아니라 실제 OS에서 확인한다.
+name: agent
+on:
+  push:
+    paths: ["agent/**", "scripts/build_agent.sh", ".github/workflows/agent.yml"]
+  workflow_dispatch:
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r agent/requirements.txt
+      - run: python -m unittest -v test_agent
+        working-directory: agent
+        env:
+          PYTHONUTF8: "1"
+      - name: 실행 파일 빌드
+        shell: bash
+        run: PYTHON=python sh scripts/build_agent.sh && ./dist/eq-agent --help

@@ -1,5 +1,7 @@
 import os
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -17,6 +19,9 @@ class FakeClient:
             body = bytes(self.chunks.pop(staged))
         self.sent.append((kind, rel, body))
         return self.status
+
+    def post(self, path, body=b""):
+        return 503, b""  # heartbeat
 
     def put_chunk(self, payload_sha, offset, data):
         part = self.chunks.setdefault(payload_sha, bytearray())
@@ -275,6 +280,36 @@ class AgentTest(unittest.TestCase):
         self.agent = self.new_agent()
         self.assertEqual(self.cycle(), [])
         self.assertFalse(self.agent.journal.exists())
+
+    def test_real_watcher_reports_changes(self):
+        """가짜 서버만 두고 실제 OS의 파일 알림으로 생성·수정·삭제와 짧은 .tmp를 확인한다."""
+        agent = Agent(self.root, self.client, Path(self.tmp.name) / "run.json", settle=0.3, tmp_settle=0.3)
+        stop = threading.Event()
+        thread = threading.Thread(target=agent.run, args=(stop,), kwargs={"rescan_interval": 3600})
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(stop.set)
+
+        def wait_for(expected):
+            deadline = time.monotonic() + 10
+            while expected not in self.client.sent and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertIn(expected, self.client.sent)
+
+        time.sleep(1)  # 감시 시작
+        f = self.root / "a.csv"
+        f.write_bytes(b"1")
+        wait_for(("upsert", "a.csv", b"1"))
+        f.write_bytes(b"22")
+        wait_for(("upsert", "a.csv", b"22"))
+        f.unlink()
+        wait_for(("delete", "a.csv", b""))
+        t = self.root / "scan.tmp"
+        t.write_bytes(b"123")
+        time.sleep(0.1)
+        t.unlink()
+        wait_for(("upsert", "scan.tmp", b"123"))
+        wait_for(("delete", "scan.tmp", b""))
 
     def test_missing_root_does_not_delete_everything(self):
         (self.root / "a.csv").write_text("1")
