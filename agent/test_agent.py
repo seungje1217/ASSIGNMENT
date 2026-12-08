@@ -1,5 +1,7 @@
+import os
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -83,14 +85,14 @@ class AgentTest(unittest.TestCase):
         f = self.root / "scan.tmp"
         f.write_bytes(b"1234")
         self.agent.mark("scan.tmp")
-        f.write_bytes(b"56789")
+        f.write_bytes(b"5678")
         self.agent.mark("scan.tmp")
         self.assertIn("상한", self.agent.capture_error)
         self.assertEqual(self.agent.snapshots.count(), 1)
         self.assertEqual(sum(p.stat().st_size for p in self.agent.snapshots.directory.glob("snapshot-*")), 4)
-        self.agent.flush()
-        self.assertEqual(self.client.sent[0], ("upsert", "scan.tmp", b"1234"))
-        self.assertIn("상한", self.agent.capture_error)
+        self.agent.flush()  # 큐에 못 담은 최신 내용은 원본에서 직접 보낸다
+        self.assertEqual(self.client.sent, [("upsert", "scan.tmp", b"1234"), ("upsert", "scan.tmp", b"5678")])
+        self.assertEqual(self.agent.capture_error, "")
 
     def test_tmp_event_limit_also_bounds_empty_snapshots_and_deletions(self):
         self.agent.snapshots.max_events = 2
@@ -206,6 +208,73 @@ class AgentTest(unittest.TestCase):
         with patch("agent.hash_file", side_effect=swap):
             self.cycle()
         self.assertEqual(self.client.sent, [])
+
+    def test_tmp_bigger_than_queue_is_sent_from_source(self):
+        self.agent.snapshots.max_bytes = 4
+        self.agent.chunk_size = 4
+        (self.root / "big.tmp").write_bytes(b"0123456789")
+        self.assertEqual(self.cycle(), [("upsert", "big.tmp", b"0123456789")])
+
+    def test_rejected_tmp_does_not_block_other_files(self):
+        send = self.client.send
+        self.client.send = lambda kind, rel, **kw: 400 if rel == "bad.tmp" else send(kind, rel, **kw)
+        (self.root / "bad.tmp").write_bytes(b"1")
+        (self.root / "data.csv").write_bytes(b"2")
+        self.assertEqual(self.cycle(), [("upsert", "data.csv", b"2")])
+        self.assertIn("bad.tmp", self.agent.error)
+        self.assertEqual(self.agent.snapshots.count(), 1)
+
+    def test_appending_tmp_keeps_one_snapshot(self):
+        f = self.root / "grow.tmp"
+        for i in range(1, 6):
+            f.write_bytes(b"x" * i)
+            self.agent.mark("grow.tmp")
+        self.assertEqual(self.agent.snapshots.count(), 1)
+        self.agent.flush()
+        self.assertEqual(self.client.sent, [("upsert", "grow.tmp", b"xxxxx")])
+
+    def test_overwrites_while_offline_are_all_delivered(self):
+        f = self.root / "a.csv"
+        f.write_bytes(b"v0")
+        self.cycle()
+        online = self.client.send
+        def offline(*args, **kwargs):
+            raise urllib.error.URLError("down")
+        self.client.send = offline
+        for data in (b"v1", b"v2"):
+            f.write_bytes(data)
+            os.utime(f, ns=(1, len(data) + data[-1]))
+            self.cycle()
+        f.unlink()
+        self.cycle()
+        self.client.send = online
+        self.assertEqual(self.cycle(), [("upsert", "a.csv", b"v1"), ("upsert", "a.csv", b"v2"),
+                                        ("delete", "a.csv", b"")])
+
+    def test_interrupted_chunk_upload_resumes(self):
+        self.agent.chunk_size = 4
+        put, offsets = self.client.put_chunk, []
+        def flaky(payload, offset, data):
+            offsets.append(offset)
+            if offsets == [0, 4]:
+                raise urllib.error.URLError("down")
+            return put(payload, offset, data)
+        self.client.put_chunk = flaky
+        self.agent.snapshots.max_bytes = 0  # 원본에서 보내는 경로만 본다
+        (self.root / "big.bin").write_bytes(b"0123456789")
+        self.cycle()
+        self.assertEqual(self.cycle(), [("upsert", "big.bin", b"0123456789")])
+        self.assertEqual(offsets, [0, 4, 4, 8])
+
+    def test_state_journal_survives_restart_and_torn_line(self):
+        (self.root / "a.csv").write_bytes(b"1")
+        (self.root / "b.csv").write_bytes(b"2")
+        self.cycle()
+        with open(self.agent.journal, "a") as f:
+            f.write('["half')
+        self.agent = self.new_agent()
+        self.assertEqual(self.cycle(), [])
+        self.assertFalse(self.agent.journal.exists())
 
     def test_missing_root_does_not_delete_everything(self):
         (self.root / "a.csv").write_text("1")

@@ -5,6 +5,9 @@
 <h2>{{ node.device.name }} / {{ node.path }}
   {% if node.is_dir %}<span class="badge">현재 폴더 · 이전 파일 이력</span>{% endif %}
   {% if node.deleted %}<span class="badge deleted">삭제됨</span>{% endif %}</h2>
+{% if previous %}
+<p class="muted">이름 변경 추정 · 이전 이름: <a href="{% url 'file' previous.pk %}">{{ previous.path }}</a></p>
+{% endif %}
 <table>
   <tr><th>버전</th><th>동작</th><th>시각</th><th>크기</th><th>SHA-256</th><th>수행자</th><th></th></tr>
   {% for v in versions %}

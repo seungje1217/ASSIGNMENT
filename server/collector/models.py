@@ -3,11 +3,12 @@ import uuid
 from django.db import models
 from django.db.models import Exists, OuterRef
 
+from .fields import EncryptedTextField
+
 
 class Device(models.Model):
     name = models.CharField(max_length=64, unique=True)
-    # HMAC 검증에는 원본 키가 필요해 해시로 저장할 수 없다. 운영에서는 DB 컬럼 암호화 대상.
-    api_key = models.CharField(max_length=128)
+    api_key = EncryptedTextField()
     last_seen = models.DateTimeField(null=True, blank=True)
     host = models.CharField(max_length=255, blank=True)
     agent_pending = models.PositiveIntegerField(default=0)

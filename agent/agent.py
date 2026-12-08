@@ -3,7 +3,7 @@
 설계
 - 일반 파일은 전송 시점의 실제 내용과 마지막 수신 상태를 비교한다.
 - 짧게 존재하는 .tmp는 watchdog 이벤트를 받을 때 내용을 먼저 보관한다.
-- 일반 파일은 지문만 저장하고, 짧게 존재하는 .tmp만 상한이 있는 디스크 큐에 보관한다.
+- 평소에는 지문만 저장한다. 내용 사본은 .tmp와 서버가 끊긴 동안의 파일만 상한이 있는 디스크 큐에 둔다.
 - 서버가 202로 받은 뒤에야 상태를 갱신하므로, 끊겨 있던 변경은 복구 후 다시 보낸다.
 """
 
@@ -99,12 +99,15 @@ class Client:
 
 
 class Agent:
-    def __init__(self, root, client, state_file, settle=1.0, tmp_settle=0.0, max_wait=10.0,
+    def __init__(self, root, client, state_file, settle=1.0, tmp_settle=1.0, max_wait=10.0,
                  spool_max_bytes=64 * 1024 * 1024, spool_max_events=4096):
         self.root, self.client, self.state_file = Path(root).resolve(), client, Path(state_file)
         self.settle, self.tmp_settle, self.max_wait = settle, tmp_settle, max_wait
         # rel -> None(폴더) | {"sha", "size", "mtime"}
         self.state = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
+        self.journal, self.journaled = self.state_file.with_suffix(".journal"), 0
+        if self.journal.exists():
+            self.replay_journal()
         self.dirty = {}  # rel -> [처음 감지 시각, 마지막 감지 시각]
         self.lock = threading.Lock()
         self.error = ""
@@ -114,6 +117,7 @@ class Agent:
         self.snapshots = SnapshotQueue(self.state_file.with_suffix(".spool"),
                                        spool_max_bytes, spool_max_events)
         self.capture_error = ""
+        self.uploaded = {}  # 조각 전송 중인 payload sha -> 서버가 받은 바이트 수
 
     @contextmanager
     def open_source(self, path, mode="rb"):
@@ -162,23 +166,30 @@ class Agent:
         with self.lock:
             self.dirty.setdefault(rel, [now, now])[1] = now
         if rel.lower().endswith(".tmp"):
-            self.capture_tmp(rel)
+            self.snapshot_now(rel)
 
-    def capture_tmp(self, rel):
+    def snapshot_now(self, rel):
+        """지금 내용을(없으면 삭제를) 큐에 담는다. False면 담지 못했으니 원본에서 직접 보내야 한다."""
         path = self.root / rel
-        if self.rel(path) is None or path.is_dir():
-            return
+        if self.rel(path) is None or path.is_dir() or (rel in self.state and self.state[rel] is None
+                                                       and not path.exists()):
+            return False
         try:
+            # 상한보다 큰 파일은 복사하지 않고 원본에서 조각으로 보낸다.
+            if path.exists() and path.stat().st_size > self.snapshots.max_bytes:
+                return False
             self.snapshots.capture(rel, lambda: self.open_source(path), deleted=not path.exists(),
                                    known=self.state.get(rel))
             if self.capture_error.startswith(rel + ":"):
                 self.capture_error = ""
+            return True
         except FileNotFoundError:
             # OS가 이벤트를 전달하기 전에 이미 사라졌다면 내용은 복구할 수 없다.
             self.capture_error = f"{rel}: 스냅샷 전에 파일이 사라졌습니다"
         except (OSError, RuntimeError) as e:
             self.capture_error = f"{rel}: {e}"[:300]
-            log.warning(".tmp 보관 실패 %s", self.capture_error)
+            log.warning("사본 보관 실패 %s", self.capture_error)
+        return False
 
     def scan(self):
         """시작할 때와 주기적으로 전체를 비교한다. 감시 이벤트를 놓쳐도(네트워크 드라이브, 재시작) 복구된다."""
@@ -241,46 +252,80 @@ class Agent:
 
     def flush(self):
         self.apply_server_requests()
+        ready = self.due(time.monotonic())
+        with self.lock:
+            writing = set(self.dirty) - set(ready)  # 아직 쓰는 중: 사본을 합칠 수 있게 기다린다
         try:
-            self.flush_snapshots()
-        except (OSError, RuntimeError) as e:
-            self.error = f".tmp 전송 보류: {e}"[:300]
+            blocked = self.flush_snapshots(writing)
+        except urllib.error.URLError as e:
+            self.error = f"서버 연결 실패: {e}"[:300]
+            self.stash(ready)
             return
         if not self.root.is_dir():
             return
-        for rel in self.due(time.monotonic()):
+        for index, rel in enumerate(ready):
+            if rel in blocked:
+                continue  # 앞선 사본이 먼저 가야 순서가 유지된다
             with self.lock:
                 entry = self.dirty.pop(rel)
             try:
                 path = self.root / rel
-                if (rel.lower().endswith(".tmp") and self.rel(path) is not None
-                        and not path.is_dir() and not (rel in self.state and self.state[rel] is None)):
-                    self.capture_tmp(rel)
-                    self.flush_snapshots()
+                if rel.lower().endswith(".tmp") and self.snapshot_now(rel):
+                    blocked |= self.flush_snapshots(writing)
                 else:
                     self.sync(rel)
-                self.error = ""
+                    if self.capture_error.startswith(rel + ":"):
+                        self.capture_error = ""  # 원본에서 직접 보냈다
+                if not blocked:
+                    self.error = ""
             except (OSError, RuntimeError) as e:
                 with self.lock:
                     self.dirty.setdefault(rel, entry)  # 다음 주기에 재시도
                 self.error = f"{rel}: {e}"[:300]
                 log.warning("전송 보류 %s", self.error)
                 if isinstance(e, urllib.error.URLError):
+                    self.stash(ready[index:])
                     return  # 서버에 닿지 않으면 나머지도 다음에
 
-    def flush_snapshots(self):
-        while entry := self.snapshots.first():
+    def stash(self, rels):
+        """서버가 끊긴 동안의 중간본을 남긴다. 상한을 넘으면 원래대로 최신 내용만 나중에 보낸다."""
+        for rel in rels:
+            if (self.root / rel).is_dir() or (rel in self.state and self.state[rel] is None):
+                continue  # 폴더는 연결된 뒤 현재 상태를 보낸다
+            if self.snapshot_now(rel):
+                with self.lock:
+                    self.dirty.pop(rel, None)
+
+    def flush_snapshots(self, writing=()):
+        """큐를 순서대로 보낸다. 거절된 경로만 남기고 나머지는 계속 보내며, 못 보낸 경로를 돌려준다."""
+        blocked = set()
+        for entry in self.snapshots.pending():
             rel = entry["rel"]
-            if entry["kind"] == "delete":
-                self.send("delete", rel)
-                self.state.pop(rel, None)
-            else:
-                path = self.snapshots.directory / entry["filename"]
-                if not self.upload("upsert", rel, path, 0, entry["size"], entry["sha"], entry["sha"], snapshot=True):
-                    raise RuntimeError("서버 응답 409")
-                self.state[rel] = {"sha": entry["sha"], "size": entry["size"], "mtime": entry["mtime"]}
-            self.save()
+            if rel in blocked or rel in writing:
+                blocked.add(rel)
+                continue
+            try:
+                if entry["kind"] == "delete":
+                    self.send("delete", rel)
+                    self.state.pop(rel, None)
+                else:
+                    path = self.snapshots.directory / entry["filename"]
+                    if not self.upload("upsert", rel, path, 0, entry["size"], entry["sha"], entry["sha"],
+                                       snapshot=True):
+                        raise RuntimeError("서버 응답 409")
+                    self.state[rel] = {"sha": entry["sha"], "size": entry["size"], "mtime": entry["mtime"]}
+            except urllib.error.URLError:
+                raise
+            except (OSError, RuntimeError) as e:
+                blocked.add(rel)
+                self.error = f"사본 전송 보류 {rel}: {e}"[:300]
+                log.warning(self.error)
+                continue
+            self.save(rel)
             self.snapshots.acknowledge(entry["id"])
+            if not blocked:
+                self.error = ""
+        return blocked
 
     def send(self, kind, rel, size=None, **kwargs):
         status = self.client.send(kind, rel, **kwargs)
@@ -298,7 +343,7 @@ class Agent:
             if rel in self.state:
                 self.send("rmdir" if self.state[rel] is None else "delete", rel)
                 del self.state[rel]
-                self.save()
+                self.save(rel)
             return
         if path.is_file():
             self.sync_file(rel, path)
@@ -315,7 +360,7 @@ class Agent:
             del self.state[rel]
         else:
             return  # 보내기 전에 생겼다 사라진 파일
-        self.save()
+        self.save(rel)
 
     def sync_file(self, rel, path):
         before = path.stat()
@@ -334,7 +379,7 @@ class Agent:
             if not sent and not self.upload("upsert", rel, path, 0, size, digest, digest):
                 raise RuntimeError("서버 응답 409")
         self.state[rel] = {"sha": digest, "size": size, "mtime": before.st_mtime_ns}
-        self.save()
+        self.save(rel)
 
     def upload(self, kind, rel, path, start, end, payload_sha, sha, base="", snapshot=False):
         """파일의 [start, end) 구간을 보낸다. 크면 조각으로 올린 뒤 이벤트를 확정한다."""
@@ -345,17 +390,48 @@ class Agent:
                 if sha256(data) != payload_sha:
                     raise RuntimeError("보내는 동안 내용이 바뀌었습니다")
                 return self.send(kind, rel, body=data, sha=sha, base=base)
-            for offset in range(0, end - start, self.chunk_size):
-                status = self.client.put_chunk(payload_sha, offset, f.read(min(self.chunk_size, end - start - offset)))
+            # 끊겼던 전송은 서버가 받은 데까지 건너뛰고 이어서 보낸다.
+            for offset in range(self.uploaded.get(payload_sha, 0), end - start, self.chunk_size):
+                f.seek(start + offset)
+                data = f.read(min(self.chunk_size, end - start - offset))
+                status = self.client.put_chunk(payload_sha, offset, data)
                 if status != 200:
+                    self.uploaded.pop(payload_sha, None)  # 서버에 앞 조각이 없으면 처음부터
                     raise RuntimeError(f"조각 전송 실패 {status}")
-        return self.send(kind, rel, size=end - start, sha=sha, base=base, staged=payload_sha)
+                self.uploaded[payload_sha] = offset + len(data)
+        try:
+            sent = self.send(kind, rel, size=end - start, sha=sha, base=base, staged=payload_sha)
+        except RuntimeError:  # 422 등: 서버의 조각을 믿을 수 없으니 다음에는 처음부터
+            self.uploaded.pop(payload_sha, None)
+            raise
+        self.uploaded.pop(payload_sha, None)
+        return sent
 
-    def save(self):
+    def save(self, rel=None):
+        """바뀐 항목만 journal에 덧붙인다. 매번 전체를 다시 쓰면 파일이 많을 때 느려진다."""
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        if rel is not None and self.journaled < max(1000, len(self.state)):
+            with open(self.journal, "a", encoding="utf-8") as f:
+                f.write(json.dumps([rel, self.state[rel]] if rel in self.state else [rel]) + "\n")
+            self.journaled += 1
+            return
         tmp = self.state_file.with_suffix(".new")
         tmp.write_text(json.dumps(self.state))
         os.replace(tmp, self.state_file)
+        self.journal.unlink(missing_ok=True)
+        self.journaled = 0
+
+    def replay_journal(self):
+        for line in self.journal.read_text(encoding="utf-8").splitlines():
+            try:
+                rel, *value = json.loads(line)
+            except ValueError:
+                break  # 쓰다가 꺼진 마지막 줄
+            if value:
+                self.state[rel] = value[0]
+            else:
+                self.state.pop(rel, None)
+        self.save()
 
     def heartbeat_forever(self, interval, stop):
         while not stop.is_set():
@@ -416,8 +492,8 @@ def main():
     parser.add_argument("--key", default=os.environ.get("AGENT_KEY"), help="장비 API 키 (또는 AGENT_KEY)")
     parser.add_argument("--state", help="상태 파일 (기본: .agent_state/<장비>.json)")
     parser.add_argument("--cafile", help="HTTPS 서버의 인증서(사설 인증서일 때)")
-    parser.add_argument("--tmp-settle", type=float, default=0.0, help=".tmp 재확인 대기(초), 최초 감지는 즉시 보관")
-    parser.add_argument("--spool-max-mb", type=int, default=64, help=".tmp 보관 큐 용량 상한(MiB)")
+    parser.add_argument("--tmp-settle", type=float, default=1.0, help=".tmp 재확인 대기(초), 최초 감지는 즉시 보관")
+    parser.add_argument("--spool-max-mb", type=int, default=64, help="보관 큐(.tmp, 끊김 중 파일) 용량 상한(MiB)")
     args = parser.parse_args()
     if not args.key:
         parser.error("--key 또는 AGENT_KEY가 필요합니다")

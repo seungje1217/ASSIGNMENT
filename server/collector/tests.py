@@ -6,6 +6,8 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from django.contrib.auth.models import User
+from django.core.cache import cache
+from django.db import connection
 from django.test import TestCase, override_settings
 
 from . import storage
@@ -201,3 +203,26 @@ class PipelineTest(TestCase):
         self.assertContains(self.client.get(f"/files/{node.pk}/"), "x,y")
         download = self.client.get(f"/versions/{node.versions.first().pk}/download/")
         self.assertEqual(b"".join(download.streaming_content), b"x,y")
+
+    def test_device_key_is_encrypted_in_database(self):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT api_key FROM collector_device WHERE name = 'eqA'")
+            stored = cursor.fetchone()[0]
+        self.assertNotEqual(stored, "k")
+        self.assertEqual(Device.objects.get(name="eqA").api_key, "k")
+
+    def test_login_is_locked_after_repeated_failures(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        for _ in range(5):
+            self.client.post("/login/", {"username": "admin", "password": "bad"})
+        response = self.client.post("/login/", {"username": "admin", "password": "pw"})
+        self.assertContains(response, "너무 많습니다")
+
+    def test_renamed_file_links_to_previous_name(self):
+        self.post("upsert", "old.csv", b"same")
+        self.post("delete", "old.csv")
+        self.post("upsert", "new.csv", b"same")
+        self.client.login(username="admin", password="pw")
+        node = Node.objects.get(path="new.csv")
+        self.assertContains(self.client.get(f"/files/{node.pk}/"), "이전 이름")

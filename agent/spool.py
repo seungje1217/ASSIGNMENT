@@ -1,4 +1,4 @@
-"""짧게 존재하는 .tmp의 스냅샷 큐. 내용은 파일, 순서와 메타데이터는 SQLite에 보관한다."""
+"""아직 못 보낸 스냅샷 큐(.tmp, 서버가 끊긴 동안의 파일). 내용은 파일, 순서와 메타데이터는 SQLite에 보관한다."""
 
 import hashlib
 from contextlib import contextmanager
@@ -36,14 +36,17 @@ class SnapshotQueue:
     def capture(self, rel, opener, deleted=False, known=None):
         with self.lock, self.connect() as db:
             count, used = db.execute("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM pending").fetchone()
-            last = db.execute("SELECT kind, sha FROM pending WHERE rel=? ORDER BY id DESC LIMIT 1",
-                              (rel,)).fetchone()
+            row = db.execute("SELECT id, kind, sha, size, filename FROM pending WHERE rel=? ORDER BY id DESC LIMIT 1",
+                             (rel,)).fetchone()
+            last = row and (row[1], row[2])
+            # 아직 안 보낸 직전 사본. 새 내용이 그 뒤에 이어 쓴 것이면 바꿔 담아도 잃는 것이 없다.
+            old = row if row and row[1] == "upsert" else None
             if deleted and last is None and known is None:
                 return
             if deleted and last and last[0] == "delete":
                 return
-            if count >= self.max_events:
-                raise RuntimeError(".tmp 보관 큐의 이벤트 상한에 도달했습니다")
+            if count >= self.max_events and (deleted or not old):
+                raise RuntimeError("보관 큐의 이벤트 상한에 도달했습니다")
             filename, digest, size, mtime = "", "", 0, 0
             if not deleted:
                 fd, name = tempfile.mkstemp(prefix="snapshot-", dir=self.directory)
@@ -51,11 +54,13 @@ class SnapshotQueue:
                 try:
                     with os.fdopen(fd, "wb") as out, opener() as source:
                         mtime = os.fstat(source.fileno()).st_mtime_ns
-                        hashed = hashlib.sha256()
+                        hashed, head = hashlib.sha256(), hashlib.sha256()
                         while chunk := source.read(1024 * 1024):
+                            if old and size < old[3]:
+                                head.update(chunk[:old[3] - size])
                             size += len(chunk)
-                            if used + size > self.max_bytes:
-                                raise RuntimeError(".tmp 보관 큐의 용량 상한에 도달했습니다")
+                            if used - (old[3] if old else 0) + size > self.max_bytes:
+                                raise RuntimeError("보관 큐의 용량 상한에 도달했습니다")
                             out.write(chunk)
                             hashed.update(chunk)
                         out.flush()
@@ -64,10 +69,20 @@ class SnapshotQueue:
                     if last == ("upsert", digest) or (last is None and known and known["sha"] == digest):
                         path.unlink()
                         return
+                    replace = old and size >= old[3] and head.hexdigest() == old[2]
+                    if not replace and (used + size > self.max_bytes or count >= self.max_events):
+                        raise RuntimeError("보관 큐의 용량·이벤트 상한에 도달했습니다")
                     filename = path.name
+                    if replace:
+                        db.execute("DELETE FROM pending WHERE id=?", (old[0],))
                     db.execute("INSERT INTO pending (rel,kind,filename,sha,size,mtime) VALUES (?,?,?,?,?,?)",
                                (rel, "upsert", filename, digest, size, mtime))
                     db.commit()
+                    if replace:
+                        try:
+                            (self.directory / old[4]).unlink(missing_ok=True)
+                        except OSError:
+                            pass  # Windows에서 전송 중이면 다음 시작 때 정리
                 except BaseException:
                     path.unlink(missing_ok=True)
                     raise
@@ -75,11 +90,10 @@ class SnapshotQueue:
                 db.execute("INSERT INTO pending (rel,kind,filename,sha,size,mtime) VALUES (?,?,?,?,?,?)",
                            (rel, "delete", filename, digest, size, mtime))
 
-    def first(self):
+    def pending(self):
         with self.lock, self.connect() as db:
             db.row_factory = sqlite3.Row
-            row = db.execute("SELECT * FROM pending ORDER BY id LIMIT 1").fetchone()
-            return dict(row) if row else None
+            return [dict(row) for row in db.execute("SELECT * FROM pending ORDER BY id")]
 
     def acknowledge(self, entry_id):
         with self.lock, self.connect() as db:

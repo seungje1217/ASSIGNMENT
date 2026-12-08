@@ -56,6 +56,19 @@ def index(request):
     return render(request, "index.html", {"devices": devices, "recent": recent})
 
 
+def renamed_from(node, first):
+    """이름 변경은 삭제 + 생성으로 온다. 같은 내용이 10초 안에 지워진 파일이 있으면 이전 이름으로 추정한다."""
+    near = (first.created_at - timedelta(seconds=10), first.created_at + timedelta(seconds=10))
+    deletions = Version.objects.select_related("node").filter(
+        node__device=node.device, action=Version.Action.DELETED, created_at__range=near
+    ).exclude(node=node)
+    for deletion in deletions[:50]:
+        before = deletion.node.versions.filter(number__lt=deletion.number).exclude(sha256="").first()
+        if before and before.sha256 == first.sha256:
+            return deletion.node
+    return None
+
+
 def file_detail(request, node_id):
     node = get_object_or_404(Node.objects.select_related("device"), pk=node_id)
     versions = list(node.versions.select_related("source"))
@@ -78,7 +91,7 @@ def file_detail(request, node_id):
         request,
         "file.html",
         {"node": node, "versions": versions, "current": versions[0] if versions else None,
-         "shown": shown, "preview": preview},
+         "shown": shown, "preview": preview, "previous": renamed_from(node, versions[-1])},
     )
 
 

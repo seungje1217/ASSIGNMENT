@@ -51,6 +51,10 @@ USE_TZ = True
 LOGIN_URL = "login"
 LOGIN_REDIRECT_URL = "/"
 
+# 로그인 실패 횟수를 gunicorn 작업자들이 함께 보도록 파일 캐시를 쓴다.
+CACHES = {"default": {"BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+                      "LOCATION": os.environ.get("CACHE_DIR", "/tmp/dataserver-cache")}}
+
 STORAGE_ROOT = Path(os.environ.get("STORAGE_ROOT", BASE_DIR / "data"))
 # 요청 하나의 상한. 이보다 큰 파일은 Agent가 4MB 조각으로 나눠 보낸다.
 DATA_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024
