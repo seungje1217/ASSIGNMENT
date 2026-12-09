@@ -69,9 +69,11 @@ def apply_event(event):
     node.is_dir = False
     node.save(update_fields=["is_dir"])
     last = node.versions.first()
-    if last and not node.deleted and last.sha256 == event.sha256:
+    # node.deleted는 폴더 전환 때 지워지므로 마지막 버전의 동작으로 살아 있는지 판단한다
+    alive = bool(last) and last.action != Version.Action.DELETED
+    if alive and last.sha256 == event.sha256:
         return  # 내용이 같은 덮어쓰기·재전송은 버전을 만들지 않는다
-    action = Version.Action.MODIFIED if last and not node.deleted else Version.Action.CREATED
+    action = Version.Action.MODIFIED if alive else Version.Action.CREATED
     add_version(node, action, device.name, sha=event.sha256, size=size)
 
 
@@ -112,6 +114,9 @@ def rollback(node_id, version_id, actor):
     source = node.versions.exclude(sha256="").get(pk=version_id)
     if node.is_dir and Node.objects.filter(device=node.device, path__startswith=node.path + "/", deleted=False).exists():
         raise BadEvent("하위 항목이 있는 폴더는 파일로 롤백할 수 없습니다. 먼저 하위 항목을 삭제해 주세요.")
+    parents = [node.path.rsplit("/", i)[0] for i in range(1, node.path.count("/") + 1)]
+    if Node.objects.filter(device=node.device, path__in=parents, is_dir=False, deleted=False).exists():
+        raise BadEvent("상위 경로가 현재 파일이라 롤백할 수 없습니다.")
     ensure_node(node.device, node.path, is_dir=False, actor=actor)  # 삭제된 상위 폴더 되살리기
     node.is_dir = False
     node.save(update_fields=["is_dir"])

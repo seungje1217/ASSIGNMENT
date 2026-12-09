@@ -136,6 +136,31 @@ class PipelineTest(TestCase):
         self.assertFalse(node.deleted)
         self.assertEqual(storage.read_blob(node.versions.first().sha256), b"old file")
 
+    def test_rollback_under_live_file_parent_is_rejected(self):
+        self.post("upsert", "a/b.csv", b"child")
+        child = Node.objects.get(path="a/b.csv")
+        first = child.versions.get()
+        self.post("delete", "a/b.csv")
+        self.post("rmdir", "a")
+        self.post("upsert", "a", b"file now")
+        self.client.login(username="admin", password="pw")
+        self.assertEqual(self.client.post(f"/files/{child.pk}/rollback/", {"version": first.pk}).status_code, 409)
+        parent = Node.objects.get(path="a")
+        self.assertFalse(parent.is_dir)
+        self.assertFalse(parent.deleted)
+        self.assertEqual(self.history("a"), [(1, "created")])
+
+    def test_file_dir_file_records_created_and_keeps_child_history_link(self):
+        self.post("upsert", "a/b.csv", b"child")  # 먼저 a가 폴더인 상태
+        child = Node.objects.get(path="a/b.csv")
+        self.post("delete", "a/b.csv")
+        self.post("upsert", "a", b"x")
+        self.post("mkdir", "a")
+        self.post("upsert", "a", b"y")
+        self.assertEqual(self.history("a"), [(1, "created"), (2, "deleted"), (3, "created")])
+        self.client.login(username="admin", password="pw")
+        self.assertContains(self.client.get("/"), f'/files/{child.pk}/')
+
     def test_tmp_recreation_records_both_lifetimes(self):
         for data in (b"1 2 3", b"4 5 6"):
             self.post("upsert", "scan.tmp", data)

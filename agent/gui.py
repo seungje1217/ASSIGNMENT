@@ -86,7 +86,7 @@ class App:
     def start(self):
         server, device = self.server.get().strip(), self.device.get().strip()
         key, root = self.key.get().strip(), self.root_dir.get().strip()
-        if not (server.startswith(("http://", "https://")) and device and key and Path(root).is_dir()):
+        if not (server.startswith(("http://", "https://")) and device and key and root and Path(root).is_dir()):
             messagebox.showerror("입력 확인", "서버 주소(http://...), 장비, API 키, 존재하는 감시 폴더가 필요합니다.")
             return
         HOME.mkdir(exist_ok=True)
