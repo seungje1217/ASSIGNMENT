@@ -47,6 +47,23 @@ class AgentTest(unittest.TestCase):
         self.agent.flush()
         return self.client.sent
 
+    def test_directory_replacement_forgets_children_without_delete_notifications(self):
+        directory = self.root / "a"
+        directory.mkdir()
+        child = directory / "log"
+        child.write_bytes(b"same")
+        self.cycle()
+        child.unlink()
+        directory.rmdir()
+        directory.write_bytes(b"replacement")
+        self.agent.mark("a")
+        self.agent.flush()
+        self.assertNotIn("a/log", self.agent.state)
+        directory.unlink()
+        directory.mkdir()
+        child.write_bytes(b"same")
+        self.assertIn(("upsert", "a/log", b"same"), self.cycle())
+
     def test_create_append_overwrite_delete(self):
         f = self.root / "log.txt"
         f.write_bytes(b"one\n")

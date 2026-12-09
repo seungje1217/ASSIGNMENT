@@ -66,6 +66,13 @@ def apply_event(event):
 
     size = _store_content(event)
     node = ensure_node(device, event.path, is_dir=False)
+    if node.is_dir:
+        # 장비에서 이 경로가 파일이면 하위 항목은 이미 사라졌다.
+        # OS가 개별 삭제 알림을 생략해도 부모와 같은 트랜잭션에서 이력을 닫는다.
+        children = device.nodes.filter(path__startswith=node.path + "/", deleted=False)
+        for child in children.filter(is_dir=False).iterator():
+            add_version(child, Version.Action.DELETED, device.name)
+        children.filter(is_dir=True).update(deleted=True)
     node.is_dir = False
     node.save(update_fields=["is_dir"])
     last = node.versions.first()

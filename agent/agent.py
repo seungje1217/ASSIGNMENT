@@ -314,7 +314,7 @@ class Agent:
                     if not self.upload("upsert", rel, path, 0, entry["size"], entry["sha"], entry["sha"],
                                        snapshot=True):
                         raise RuntimeError("서버 응답 409")
-                    self.state[rel] = {"sha": entry["sha"], "size": entry["size"], "mtime": entry["mtime"]}
+                    self.remember_file(rel, entry["sha"], entry["size"], entry["mtime"])
             except urllib.error.URLError:
                 raise
             except (OSError, RuntimeError) as e:
@@ -379,8 +379,17 @@ class Agent:
             sent = appended and self.upload("append", rel, path, split, size, tail, digest, known["sha"])
             if not sent and not self.upload("upsert", rel, path, 0, size, digest, digest):
                 raise RuntimeError("서버 응답 409")
-        self.state[rel] = {"sha": digest, "size": size, "mtime": before.st_mtime_ns}
+        self.remember_file(rel, digest, size, before.st_mtime_ns)
         self.save(rel)
+
+    def remember_file(self, rel, digest, size, mtime):
+        if rel in self.state and self.state[rel] is None:
+            # 서버가 삭제 처리한 자식이 같은 내용으로 다시 생겨도 새 파일로 전송한다.
+            prefix = rel + "/"
+            for child in [path for path in self.state if path.startswith(prefix)]:
+                del self.state[child]
+                self.save(child)
+        self.state[rel] = {"sha": digest, "size": size, "mtime": mtime}
 
     def upload(self, kind, rel, path, start, end, payload_sha, sha, base="", snapshot=False):
         """파일의 [start, end) 구간을 보낸다. 크면 조각으로 올린 뒤 이벤트를 확정한다."""

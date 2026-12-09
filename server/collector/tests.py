@@ -161,6 +161,19 @@ class PipelineTest(TestCase):
         self.client.login(username="admin", password="pw")
         self.assertContains(self.client.get("/"), f'/files/{child.pk}/')
 
+    def test_directory_replaced_by_file_closes_only_live_descendants(self):
+        for path in ("a/sub/log", "a/removed", "ab/keep"):
+            self.post("upsert", path, b"data")
+        self.post("delete", "a/removed")
+        self.post("upsert", "a", b"replacement")
+        deleted = [(1, "created"), (2, "deleted")]
+        self.assertEqual(self.history("a/sub/log"), deleted)
+        self.assertTrue(Node.objects.get(path="a/sub").deleted)
+        self.assertEqual(self.history("ab/keep"), [(1, "created")])
+        self.post("delete", "a/sub/log")  # 늦게 온 삭제 알림
+        self.assertEqual(self.history("a/sub/log"), deleted)
+        self.assertEqual(self.history("a/removed"), deleted)
+
     def test_tmp_recreation_records_both_lifetimes(self):
         for data in (b"1 2 3", b"4 5 6"):
             self.post("upsert", "scan.tmp", data)
