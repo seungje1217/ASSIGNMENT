@@ -174,6 +174,15 @@ class PipelineTest(TestCase):
         self.assertEqual(self.history("a/sub/log"), deleted)
         self.assertEqual(self.history("a/removed"), deleted)
 
+    def test_dashboard_lists_changes_by_action(self):
+        self.post("upsert", "log.txt", b"a\n")
+        self.post("append", "log.txt", b"b\n", base=storage.sha256(b"a\n"), sha=storage.sha256(b"a\nb\n"))
+        self.post("delete", "log.txt")
+        self.client.login(username="admin", password="pw")
+        response = self.client.get("/")
+        self.assertEqual([v.get_action_display() for v in response.context["recent"]], ["삭제", "수정", "생성"])
+        self.assertContains(response, "추가된 2 B만 전송")
+
     def test_tmp_recreation_records_both_lifetimes(self):
         for data in (b"1 2 3", b"4 5 6"):
             self.post("upsert", "scan.tmp", data)

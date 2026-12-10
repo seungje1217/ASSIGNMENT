@@ -1,44 +1,69 @@
 {% extends "base.html" %}
 {% block content %}
-<h2>장비 Agent 상태</h2>
-<div class="grid">
+<h1>대시보드</h1>
+<p class="sub">장비 PC에서 수집한 파일과 Agent 상태 · 2초마다 갱신</p>
+<div class="stats">
+  <div class="card stat"><div class="label">연결된 장비</div><div class="value">{{ stats.online }}<small> / {{ devices|length }}</small></div></div>
+  <div class="card stat"><div class="label">보관 중인 파일</div><div class="value">{{ stats.files }}<small> 개</small></div></div>
+  <div class="card stat"><div class="label">누적 버전</div><div class="value">{{ stats.versions }}<small> 개</small></div></div>
+  <div class="card stat"><div class="label">처리 실패</div><div class="value{% if stats.failed %} bad{% endif %}">{{ stats.failed }}<small> 건</small></div></div>
+</div>
+
+<h2>장비별 디렉토리</h2>
+<div class="devices">
   {% for d in devices %}
-  <div class="card">
-    <h3>{{ d.name }}
+  <div class="card device">
+    <div class="head">
+      <h3>{{ d.name }}</h3>
       {% if d.online %}<span class="badge online">연결됨</span>
       {% elif d.last_seen %}<span class="badge offline">끊김</span>
       {% else %}<span class="badge">미접속</span>{% endif %}
-    </h3>
-    <div>마지막 신호: {{ d.last_seen|date:"H:i:s"|default:"-" }}</div>
-    <div>마지막 동기화: {{ d.last_sync|date:"m-d H:i:s"|default:"-" }}</div>
-    <div>Agent 대기 {{ d.agent_pending }} · 서버 대기 {{ d.queued }} · 실패 {{ d.failed }}</div>
-    <div class="muted">{{ d.host }}</div>
-    {% if d.agent_error and d.online %}<div class="badge failed">{{ d.agent_error }}</div>{% endif %}
+    </div>
+    <div class="meta">
+      <div><span>마지막 신호</span><span>{{ d.last_seen|date:"H:i:s"|default:"-" }}</span></div>
+      <div><span>마지막 동기화</span><span>{{ d.last_sync|date:"H:i:s"|default:"-" }}</span></div>
+      <div><span>대기 (Agent · 서버)</span><span>{{ d.agent_pending }} · {{ d.queued }}</span></div>
+    </div>
+    {% if d.host %}<div class="muted host">{{ d.host }}</div>{% endif %}
+    {% if d.failed %}<div class="error">처리 실패 {{ d.failed }}건</div>{% endif %}
+    {% if d.agent_error and d.online %}<div class="error">{{ d.agent_error }}</div>{% endif %}
+    <div style="margin-top:12px">
+      {% if d.tree %}{% include "_tree.html" with nodes=d.tree %}{% else %}<span class="muted">수집된 파일 없음</span>{% endif %}
+    </div>
   </div>
   {% endfor %}
 </div>
 
-<h2>디렉토리</h2>
-<div class="grid">
-  {% for d in devices %}
-  <div class="card">
-    <h3>📁 {{ d.name }}</h3>
-    {% if d.tree %}{% include "_tree.html" with nodes=d.tree %}{% else %}<span class="muted">수집된 파일 없음</span>{% endif %}
-  </div>
-  {% endfor %}
+{% if unfinished %}
+<h2>처리 대기 · 실패</h2>
+<div class="card table">
+  <table>
+    {% for e in unfinished %}
+    <tr><td class="num">{{ e.received_at|date:"H:i:s" }}</td><td>{{ e.device.name }}</td><td>{{ e.path }}</td>
+      <td><span class="badge {{ e.status }}">{{ e.get_status_display }}</span> <span class="muted">{{ e.error }}</span></td></tr>
+    {% endfor %}
+  </table>
 </div>
+{% endif %}
 
-<h2>최근 동기화</h2>
-<table>
-  <tr><th>수신</th><th>장비</th><th>종류</th><th>경로</th><th>전송 크기</th><th>처리</th></tr>
-  {% for e in recent %}
-  <tr>
-    <td>{{ e.received_at|date:"H:i:s" }}</td><td>{{ e.device.name }}</td><td>{{ e.get_kind_display }}</td>
-    <td>{{ e.path }}</td><td>{{ e.payload_size }} B</td>
-    <td><span class="badge {{ e.status }}" title="{{ e.error }}">{{ e.get_status_display }}</span></td>
-  </tr>
-  {% empty %}
-  <tr><td colspan="6" class="muted">아직 수신한 이벤트가 없습니다.</td></tr>
-  {% endfor %}
-</table>
+<h2>최근 변경</h2>
+<div class="card table">
+  <table>
+    <tr><th>시각</th><th>장비</th><th>변경</th><th>파일</th><th>크기</th><th>버전</th><th>수행자</th></tr>
+    {% for v in recent %}
+    <tr>
+      <td class="num">{{ v.created_at|date:"H:i:s" }}</td>
+      <td><b>{{ v.node.device.name }}</b></td>
+      <td><span class="badge {{ v.action }}">{{ v.get_action_display }}</span></td>
+      <td><a href="{% url 'file' v.node.pk %}">{{ v.node.path }}</a>
+        {% if v.appended_bytes %}<span class="muted">· 추가된 {{ v.appended_bytes }} B만 전송</span>{% endif %}</td>
+      <td class="num">{% if v.sha256 %}{{ v.size }} B{% else %}-{% endif %}</td>
+      <td class="num">#{{ v.number }}</td>
+      <td>{{ v.actor }}</td>
+    </tr>
+    {% empty %}
+    <tr><td colspan="7" class="muted">아직 수집한 변경이 없습니다.</td></tr>
+    {% endfor %}
+  </table>
+</div>
 {% endblock %}

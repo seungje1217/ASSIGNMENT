@@ -7,7 +7,7 @@
 ![Celery](https://img.shields.io/badge/Celery-5.5-37814A?style=flat-square&logo=celery&logoColor=white)
 ![RabbitMQ](https://img.shields.io/badge/RabbitMQ-4-FF6600?style=flat-square&logo=rabbitmq&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?style=flat-square&logo=postgresql&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-45-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-46-brightgreen?style=flat-square)
 
 장비 PC의 `T_drive/<장비>` 폴더에서 생기는 생성·수정·삭제를 Agent가 감지해 단방향 HTTP로 보내고, Data Server가 파일 내용과 이력을 보관합니다. 웹 대시보드에서 장비별 폴더, 버전 이력, Agent 상태를 확인하고 이전 버전으로 되돌릴 수 있습니다.
 

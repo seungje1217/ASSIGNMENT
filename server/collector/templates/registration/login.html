@@ -1,14 +1,19 @@
 {% extends "base.html" %}
-{% block content %}
-<div class="card" style="max-width:320px;margin:60px auto">
-  <h3>대시보드 로그인</h3>
-  <form method="post">
-    {% csrf_token %}
-    {% for error in form.non_field_errors %}<p class="badge failed">{{ error }}</p>{% endfor %}
-    <p><label>아이디<br><input name="username" autocomplete="username" required></label></p>
-    <p><label>비밀번호<br><input name="password" type="password" autocomplete="current-password" required></label></p>
-    <input type="hidden" name="next" value="{{ next }}">
-    <button>로그인</button>
-  </form>
+{% block title %}로그인 · Data Server{% endblock %}
+{% block guest %}
+<div class="login">
+  <div class="card">
+    {% include "_logo.html" %}
+    <h1>Data Server</h1>
+    <p class="sub">장비 데이터의 버전 이력과 상태를 한곳에서 확인하세요.</p>
+    <form method="post">
+      {% csrf_token %}
+      {% for error in form.non_field_errors %}<p class="error">{{ error }}</p>{% endfor %}
+      <label>아이디<input name="username" autocomplete="username" placeholder="아이디를 입력하세요" required autofocus></label>
+      <label>비밀번호<input name="password" type="password" autocomplete="current-password" placeholder="비밀번호를 입력하세요" required></label>
+      <input type="hidden" name="next" value="{{ next }}">
+      <button class="btn primary">로그인</button>
+    </form>
+  </div>
 </div>
 {% endblock %}

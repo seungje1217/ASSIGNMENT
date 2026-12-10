@@ -33,6 +33,7 @@ def build_tree(device):
     nodes = device.nodes.annotate(has_file_history=Exists(Version.objects.filter(node_id=OuterRef("pk"))))
     for node in nodes:
         node.name, node.children = node.path.rsplit("/", 1)[-1], []
+        node.ext = node.name.rsplit(".", 1)[-1].lower()[:4] if "." in node.name else ""
         by_path[node.path] = node
     for path in sorted(by_path, key=lambda p: p.split("/")):
         node = by_path[path]
@@ -52,8 +53,30 @@ def index(request):
     devices = device_status()
     for d in devices:
         d.tree = build_tree(d)
-    recent = Event.objects.select_related("device").order_by("-id")[:15]
-    return render(request, "index.html", {"devices": devices, "recent": recent})
+    stats = {
+        "online": sum(d.online for d in devices),
+        "files": Node.objects.filter(is_dir=False, deleted=False).count(),
+        "versions": Version.objects.count(),
+        "failed": sum(d.failed for d in devices),
+    }
+    unfinished = Event.objects.select_related("device").exclude(status=Event.Status.DONE).order_by("-id")[:10]
+    return render(request, "index.html", {
+        "devices": devices, "stats": stats, "recent": recent_changes(), "unfinished": unfinished,
+    })
+
+
+def recent_changes(limit=15):
+    """최근 버전 목록. 전송 방식이 아니라 파일에 일어난 일(생성·수정·삭제·롤백)을 보여준다."""
+    recent = list(Version.objects.select_related("node__device").order_by("-id")[:limit])
+    appends = {
+        (device, path, sha): size
+        for device, path, sha, size in Event.objects.filter(
+            kind=Event.Kind.APPEND, sha256__in=[v.sha256 for v in recent if v.sha256]
+        ).values_list("device_id", "path", "sha256", "payload_size")
+    }
+    for v in recent:
+        v.appended_bytes = appends.get((v.node.device_id, v.node.path, v.sha256))
+    return recent
 
 
 def renamed_from(node, first):
